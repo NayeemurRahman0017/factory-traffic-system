@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+/*
+ * Custom industrial HMI palette — deliberately NOT the default Tailwind
+ * colours. Graphite panels + signal-amber accent, with traffic-signal
+ * colours reserved exclusively for the intersection view.
+ */
+@theme {
+  --color-hmi-bg: #0d1117;
+  --color-hmi-panel: #161b22;
+  --color-hmi-panel-2: #1c2330;
+  --color-hmi-border: #2d3646;
+  --color-hmi-text: #e6edf3;
+  --color-hmi-muted: #8b949e;
+  --color-hmi-accent: #f0a202; /* signal amber */
+  --color-hmi-accent-dim: #7a5400;
+  --color-hmi-ok: #2ea043;
+  --color-hmi-warn: #d29922;
+  --color-hmi-danger: #f85149;
+  --color-hmi-info: #58a6ff;
+
+  /* Traffic signals — only for signal heads */
+  --color-sig-green: #3fb950;
+  --color-sig-yellow: #d4a017;
+  --color-sig-red: #ff4d4d;
+  --color-sig-off: #30363d;
+}
+
+html,
+body {
+  background: var(--color-hmi-bg);
+  color: var(--color-hmi-text);
+  font-family: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+}
+
+@keyframes hmi-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.hmi-pulse {
+  animation: hmi-pulse 1.4s ease-in-out infinite;
+}

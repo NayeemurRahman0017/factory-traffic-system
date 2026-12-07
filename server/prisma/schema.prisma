@@ -1,0 +1,119 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum JunctionMode {
+  AUTOMATIC
+  MANUAL
+  EMERGENCY
+  DEGRADED
+  FAIL_SAFE
+}
+
+enum SignalPhase {
+  NORTH_SOUTH
+  EAST_WEST
+  ALL_RED
+}
+
+enum ControllerStatus {
+  ONLINE
+  OFFLINE
+  DEGRADED
+}
+
+enum CommandStatus {
+  PENDING
+  ACKNOWLEDGED
+  REJECTED
+  TIMED_OUT
+}
+
+model Junction {
+  id              String           @id @default(cuid())
+  name            String
+  mode            JunctionMode     @default(AUTOMATIC)
+
+  desiredPhase    SignalPhase      @default(ALL_RED)
+  actualPhase     SignalPhase      @default(ALL_RED)
+
+  queues          Json
+  controllerStatus ControllerStatus @default(ONLINE)
+
+  transitionStage String           @default("IDLE")
+  transitionDueAt DateTime?
+
+  activeDirection String?
+  manualExpiresAt DateTime?
+
+  version         Int              @default(0)
+
+  commands        ControllerCommand[]
+  events          TelemetryEvent[]
+  auditLogs       AuditLog[]
+
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model TelemetryEvent {
+  id          String   @id
+  junctionId  String
+  vehicleId   String
+  vehicleType String
+  direction   String
+  eventType   String
+  sequenceNo  Int
+  occurredAt  DateTime
+
+  junction    Junction @relation(fields: [junctionId], references: [id])
+
+  createdAt   DateTime @default(now())
+
+  @@unique([vehicleId, sequenceNo])
+  @@index([junctionId, createdAt])
+}
+
+model VehicleSequence {
+  id         String @id @default(cuid())
+  junctionId String
+  vehicleId  String
+  lastSeq    Int
+
+  @@unique([junctionId, vehicleId])
+}
+
+model ControllerCommand {
+  id         String        @id @default(cuid())
+  junctionId String
+  phase      SignalPhase
+  status     CommandStatus @default(PENDING)
+
+  issuedAt   DateTime      @default(now())
+  expiresAt  DateTime
+  ackAt      DateTime?
+
+  junction   Junction      @relation(fields: [junctionId], references: [id])
+
+  @@index([junctionId, status])
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  junctionId  String
+  eventType   String
+  direction   String?
+  mode        String?
+  description String
+  metadata    Json?
+
+  createdAt   DateTime @default(now())
+
+  junction    Junction @relation(fields: [junctionId], references: [id])
+
+  @@index([junctionId, createdAt])
+}

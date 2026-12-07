@@ -1,0 +1,10 @@
+import { makeClient } from "./db-client.mjs";
+const c = makeClient();
+await c.connect();
+const r = await c.query('select (select count(*) from "Junction") j, (select count(*) from "AuditLog") a, (select count(*) from "TelemetryEvent") t');
+console.log("counts:", JSON.stringify(r.rows[0]));
+const j = await c.query('select id, name from "Junction"');
+console.log("junctions:", JSON.stringify(j.rows));
+const lastAudit = await c.query('select "eventType", "createdAt" from "AuditLog" order by "createdAt" desc limit 3');
+console.log("latest audit:", JSON.stringify(lastAudit.rows));
+await c.end();
