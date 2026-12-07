@@ -1,216 +1,223 @@
-# Factory Floor Traffic & Bay Interlock System — Frontend
+# Factory Floor Traffic & Bay Interlock System
 
-Operator console for a factory-floor intersection: live signal state (desired vs
-actual), queue telemetry, manual/emergency control, audit history and
-junction management. **Frontend only** (per assessment scope) — the backend is
-specified as a design plan in [`docs/BACKEND_PLAN.md`](docs/BACKEND_PLAN.md)
-(design documents, no code) and the HTTP contract in [`docs/API.md`](docs/API.md).
+Event-driven backend + operator console for a factory-floor intersection (Junction A / Bay A, with Bay B and more created dynamically). Forklifts, AGVs, trucks and emergency vehicles share narrow corridors; the system schedules signal phases safely, preempts for emergencies, accepts operator overrides, and tracks what the controller was *told* to do versus what it *confirmed* doing.
+
+```
+client/   Next.js 16 · React 19 · TypeScript · Tailwind 4 · Vitest  →  Operator Console + the domain engine
+server/   Express 5 · Prisma 7 · PostgreSQL · Zod (installed)        →  REST transport, registry, persistence
+docs/     API.md (REST contract) · project-queries.sql (PostgreSQL helper queries)
+```
 
 ## Quick start
 
-Repository layout: **`client/`** = this frontend (Next.js) · **`server/`** =
-backend (Express + Prisma, plan-only per assessment scope) · **`docs/`** =
-API contract + backend design plan.
-
 ```bash
-cd client
+# 1. Backend (needs PostgreSQL; without it the API runs in-memory and says so at boot)
+cd server
 npm install
-npm run dev      # http://localhost:3000 — runs in DEMO mode (simulated backend)
-npm test         # npx vitest run — 35 tests (engine + scheduling)
-npm run build    # production build (TypeScript checked)
+# create server/.env:   DATABASE_URL=postgresql://USER:PASS@localhost:5432/factory_traffic_system
+#                       PORT=4000            (optional, default 4000)
+#                       TRAFFIC_SIM=0        (optional, disables the background traffic simulator)
+npx prisma generate && npx prisma db push     # no migrations folder is committed, so use db push
+npm run dev                                   # http://localhost:4000
+
+# 2. Console
+cd ../client
+npm install
+cp .env.example .env.local                    # NEXT_PUBLIC_API_BASE_URL=http://localhost:4000
+npm run dev                                   # http://localhost:3000
+npm test                                      # 35 Vitest tests (engine + scheduling), no HTTP/browser needed
 ```
 
-Point the console at a real backend with `NEXT_PUBLIC_API_BASE_URL` (see
-`.env.example`). When the backend is unreachable the client **automatically
-falls back to the in-browser demo adapter** and shows a demo-mode banner.
-
-Stack: **Next.js 16 (App Router) · React 19 · TypeScript · Tailwind CSS 4 ·
-Vitest · React Hot Toast · ES Modules**. Custom HMI theme (graphite +
-signal-amber `@theme` in `client/src/app/globals.css`) — no default Tailwind palette.
+If the backend is unreachable, the console automatically falls back to an in-browser **demo adapter** (same engine, simulated backend) and shows a banner, so the UI is always demonstrable.
 
 ---
 
-## 1. Architecture & Concurrency
+## 1. Architecture & Concurrency Strategy
 
-```
-client/src/
-├── app/                    # Next.js App Router shell (console page, layout, theme)
-├── components/             # IntersectionView · ControlPanel · AuditHistory · JunctionManager
-├── engine/                 # ★ framework-agnostic domain engine (pure TS)
-│   ├── junction.ts         #   state machine + safety invariants (JunctionEngine)
-│   ├── scheduling.ts       #   deterministic scoring / arbitration
-│   └── *.test.ts           #   Vitest suites (no HTTP, no browser, injected clock)
-└── lib/
-    ├── types.ts            # shared domain + API types (mirror docs/API.md)
-    ├── api.ts              # REST client with live → demo fallback
-    ├── demoAdapter.ts      # in-browser simulated backend (500 ms tick)
-    └── usePolling.ts       # 1.2 s polling loop, pauses when tab is hidden
-```
+### Layers
 
-**Layering rule:** the engine knows nothing about React, HTTP or timers —
-time enters only through `tick(now)` / `ingestEvent(raw, now)` /
-`submitCommand(req, now)` / `acknowledge(id, ack, now)`. The UI and the demo
-adapter are interchangeable *transports* around the same engine, which is why
-the same code that powers demo mode runs verbatim on the real backend later.
+| Layer | Where | Responsibility |
+|---|---|---|
+| **Transport** | `server/src/index.ts` | Express REST API. Validates the shape of requests and maps them to registry calls. No scheduling or safety logic. MQTT is not implemented. |
+| **Domain engine** | `client/src/engine/junction.ts`, `scheduling.ts` | Framework-agnostic TypeScript: state machine, scoring, safety invariants, telemetry validation/dedupe, arbitration. No HTTP, no DB, no timers, no clock. Time enters only through `tick(now)`, `ingestEvent(raw, now)`, `submitCommand(req, now)`, `acknowledge(id, ack, now)`. Fully unit-testable. |
+| **Registry** | `server/src/registry.ts` | One `JunctionEngine` per junction, per-junction serialisation, command idempotency, in-memory audit history, persistence hooks. |
+| **Persistence** | `server/src/db.ts`, `prisma/schema.prisma` | PostgreSQL via Prisma. Telemetry events and audit log are written through hooks. |
+| **Controller adapter** | `registry.tickAll` + `POST /api/controller/ack` | Simulates the PLC. A pending command is auto-ACKed after 500 ms; the ack endpoint lets a controller (or test) answer ACK / NACK / OFFLINE / DELAYED explicitly. |
+| **Console** | `client/src/components`, `lib/` | Live intersection, control/simulation panel, audit history, junction manager. Polling client with live→demo fallback. |
 
-**Concurrency model:**
+The engine is **shared by both sides**: the server imports it through a TypeScript path alias (`@/* → ../client/src/*`), and the client's demo adapter runs the same code. There is one implementation of the safety rules, not two.
 
-- **Single-writer engine.** All state transitions happen inside `JunctionEngine`;
-  outside code may only submit *intents*. `version` increments on every mutation
-  so the UI can discard stale poll responses.
-- **Polling, not sockets.** `usePolling` fetches snapshots every 1.2 s; requests
-  are serialised (no overlapping in-flight fetch) and pause when
-  `document.hidden`, so a background tab never queues up stale writes.
-- **Idempotent ingest.** Telemetry is deduped by `event_id` and guarded per
-  vehicle by `sequence_no` (out-of-order events are counted and ignored, never
-  double-applied) — safe to retry over an unreliable network.
-- **Command deadline.** Every controller command carries `expires_at`
-  (5 s). Divergence between `desired_signals` and `actual_signals` past the
-  deadline drives DEGRADED → FAIL_SAFE (see §3).
-- **ES Modules everywhere** (`"type": "module"`, `import`/`export` only).
+No junction ID is hardcoded in the engine or UI: junctions are created at runtime (`POST /api/junctions`), listed, switched, and deleted. The server seeds "Bay A Intersection" and "Bay B Crossing" on first boot only.
+
+### Race-condition prevention
+
+1. **Per-junction mailbox (actor-style).** Every mutation (telemetry ingest, operator command, controller ack, scheduler tick) goes through `registry.run(id, fn)`, a promise chain per junction. Jobs for one junction run strictly one after another. The engine methods are synchronous, so a job can never be interleaved with another. Events arriving milliseconds apart are applied in arrival order against consistent state. Different junctions run independently.
+2. **Optimistic concurrency.** Every snapshot carries a monotonically increasing `version`. A command may send `If-Match: <version>`. If the junction changed in the meantime it returns outcome `CONFLICT` (the operator saw stale state) and nothing is applied.
+3. **Idempotent commands.** `request_id` on a command: a replay returns the stored original response (cache of the last ~500 request ids per junction), so a retried HTTP call can't issue a second manual switch.
+4. **Idempotent telemetry.** Dedupe by `event_id` (set per engine) and guard by per-vehicle `sequence_no`: stale/out-of-order events are counted and ignored, never applied twice. The database upserts by `event_id` as well.
+5. **Queues can't go negative.** Queues are arrays; a clear for a vehicle that isn't queued is recorded as `QUEUE_CLAMPED` and changes nothing.
+6. **No blocking calls.** There is no `sleep()` anywhere. Timers are one 100 ms scheduler (`setInterval → registry.tickAll`) that enqueues `tick(now)` on each mailbox; stage durations are deadlines (`transitionDueAt`) compared against `now`.
+7. **Client side.** Polling is serialised (no overlapping fetches) and pauses when the tab is hidden; the one-click **Concurrent Stress Test** fires telemetry + manual command + return-to-automatic + ack concurrently with `Promise.allSettled` so the serialisation can be observed.
+
+---
 
 ## 2. Scheduling & State Machine
 
-### Scoring formula (`client/src/engine/scheduling.ts`, weights exported as `WEIGHTS`)
+### Scoring formula (`scheduling.ts`, weights exported as `WEIGHTS`)
+
+An *axis* is NORTH_SOUTH or EAST_WEST; its score covers both directions' queues:
 
 ```
-score(axis) = W_QUEUE(2)   × queueCount
-            + W_PRI(1)     × priorityPoints          # EMERGENCY 100 · TRUCK 30 · FORKLIFT 10 · EMPLOYEE 5
-            + W_WAIT(0.5)  × waitSeconds             # capped at WAIT_CAP = 120 s
-            + starvationBonus(waitSeconds)           # 0 <30 s → 50 + 25·⌊(t−30)/15⌋, cap 200
+score(axis) = 2 × queueCount
+            + 1 × priorityPoints                  EMERGENCY 100 · TRUCK 30 · FORKLIFT 10 · EMPLOYEE_VEHICLE 5
+            + 0.5 × waitSeconds                   wait of the OLDEST vehicle on the axis, capped at 120 s
+            + starvationBonus(waitSeconds)        0 below 30 s; then min(200, 50 + 25 × ⌊(wait − 30) / 15⌋)
+score(empty axis) = 0
 ```
 
-The escalating starvation term guarantees a permanently busy high-priority
-axis can never starve a low-priority one (after ~45 s the bonus alone outweighs
-a fresh truck on the other axis). Arbitration: after **MIN_GREEN (5 s)** yield
-to the other axis when its score is ≥ the current one (ties switch →
-deterministic round-robin, no flapping); after **MAX_GREEN (30 s)** yield
-whenever the other axis has any demand. Tie-break with no current axis:
-`NORTH_SOUTH` (deterministic).
+The starvation term escalates so a permanently busy high-priority axis cannot starve the other one forever (after roughly 45 s of waiting the bonus alone outweighs a fresh truck on the other axis). Wait time is measured from the server's receive time, not the event's `timestamp`.
 
-### State machine (`client/src/engine/junction.ts`)
+### Arbitration (automatic mode)
+
+- A green phase is held at least `MIN_GREEN` = 5 s.
+- After that the scheduler yields to the other axis when `otherScore ≥ myScore` (ties yield, which gives deterministic round-robin and no flapping).
+- After `MAX_GREEN` = 30 s it yields whenever the other axis has any waiting vehicle.
+- With nothing waiting, the current phase just stays green. Cold start with no current axis and equal scores picks NORTH_SOUTH.
+
+### State machine
 
 ```
-            ┌────────── AUTOMATIC (scheduler arbitrates) ──────────┐
-            │                                                     │
-   operator │   GREEN ──5 s──▶ YELLOW ──2 s──▶ ALL_RED ──▶ GREEN   │
-   request  │    ▲                                    │           │
-            └────┘         (mandatory clearance, never GREEN→GREEN)│
-                     MANUAL (60 s expiry) · EMERGENCY (preemption) │
-                     DEGRADED (desired ≠ actual ≤ 8 s)             │
-                     FAIL_SAFE (everything red, awaiting ACK) ◀────┘
+   GREEN(axis) ──▶ YELLOW (5 s) ──▶ ALL_RED (2 s) ──▶ GREEN(next axis)     direct GREEN→GREEN is not possible
 ```
 
-**Four safety invariants** (asserted in `junction.test.ts`):
+Stages are `GREEN | YELLOW | ALL_RED`; **modes** are `AUTOMATIC | MANUAL | EMERGENCY | DEGRADED | FAIL_SAFE`. If a new target arrives while a clearance is already running, the target is changed (`CLEARANCE_RETARGET`) instead of starting a second one.
 
-1. **No conflicting greens** — NORTH/SOUTH and EAST/WEST are never green together.
-2. **Mandatory clearance** — GREEN → YELLOW (5 s) → ALL_RED (2 s) → GREEN; direct GREEN→GREEN is forbidden (even emergency preemption and manual overrides run the clearance).
-3. **No direct state writes** — outside code submits intents only; snapshots are deep copies.
-4. **desired vs actual** — `desired_signals` change when the engine decides a phase; `actual_signals` change only on controller ACK.
+| Constant | Value | | Constant | Value |
+|---|---|---|---|---|
+| YELLOW | 5 s | | COMMAND_TIMEOUT | 5 s |
+| ALL_RED | 2 s | | MANUAL_EXPIRY | 60 s |
+| MIN_GREEN | 5 s | | DIVERGED → DEGRADED | 3 s |
+| MAX_GREEN | 30 s | | DIVERGED → FAIL_SAFE | 8 s |
 
-Modes: `AUTOMATIC | MANUAL | EMERGENCY | DEGRADED | FAIL_SAFE`.
-Emergency preemption takes priority over manual requests; `RETURN_TO_AUTOMATIC`
-is refused while an emergency vehicle is queued; manual overrides auto-expire
-after 60 s; a conflicting operator command during an in-flight manual switch
-returns `CONFLICT`.
+### The four invariants (all covered by `junction.test.ts`)
 
-**Timings** (exported as `TIMINGS`): YELLOW 5 s · ALL_RED 2 s · MIN_GREEN 5 s ·
-MAX_GREEN 30 s · COMMAND_TIMEOUT 5 s · MANUAL_EXPIRY 60 s ·
-DIVERGED_DEGRADED 3 s · DIVERGED_FAIL_SAFE 8 s.
+1. **No conflicting greens.** Signals are always built per axis (`axisSignals`), so NS and EW are never green together.
+2. **Mandatory clearance.** GREEN → YELLOW (5 s) → ALL_RED (2 s) → GREEN, including for emergency preemption and manual requests.
+3. **No direct state writes.** The only mutators are `ingestEvent`, `submitCommand`, `acknowledge`, `tick`. Clients send intents (`MANUAL_GREEN_REQUEST`, `RETURN_TO_AUTOMATIC`); `snapshot()` returns copies.
+4. **Desired vs actual.** `desired_signals` changes when the engine decides; `actual_signals` changes **only** on a controller ACK. A command that isn't ACKed within 5 s becomes `TIMED_OUT`; divergence enters DEGRADED and, if it persists, FAIL_SAFE.
 
-**UI features:** live intersection with desired-vs-actual signal heads, per
-direction queues, mode/controller badges; operator panel (arrivals, clearances,
-emergency, manual override, ACK/NACK/OFFLINE simulation, **1-click Concurrent
-Stress Test** firing 4–5 rapid mixed events); filterable audit history;
-junction switch/create; loading skeletons, disabled buttons and error banners
-throughout.
+### Emergency preemption and operator arbitration
 
-## 3. Crash Recovery
+- **Emergency arrival** (`VEHICLE_ARRIVED` with type EMERGENCY): mode becomes EMERGENCY and a safe clearance toward the emergency axis starts immediately (no waiting for MIN_GREEN). If that axis is already green, it simply holds. When the emergency vehicle's `VEHICLE_CLEARED` arrives, mode returns to AUTOMATIC.
+- **Manual request during EMERGENCY:** refused with `CONFLICT`. `RETURN_TO_AUTOMATIC` is also refused until the emergency clears.
+- **Emergency arriving during MANUAL:** emergency wins; the manual override is **cancelled** (its expiry is cleared), not suspended. After the emergency clears the junction is AUTOMATIC.
+- **Conflicting operator commands:** while a manual switch to one axis is in flight (command pending), a manual request for the other axis returns `CONFLICT`. A repeat request for the already-active manual axis is an idempotent `ACCEPTED`. `RETURN_TO_AUTOMATIC` while already automatic is a no-op `ACCEPTED`.
+- **Manual expiry:** a manual override lasts 60 s, then the engine writes `MANUAL_EXPIRED` and returns to AUTOMATIC. While in MANUAL, the scheduler does not switch phases.
 
-- **Engine state is rebuildable.** The engine holds no irreplaceable data:
-  on restart the backend replays persisted telemetry events + commands (both
-  idempotent) into a fresh `JunctionEngine` and re-derives queues, stage and
-  mode. `event_id` dedup and per-vehicle `sequence_no` make replay safe.
-- **Command deadline → DEGRADED → FAIL_SAFE.** A command with no ACK within 5 s
-  marks the command `TIMED_OUT` and the junction DEGRADED (desired ≠ actual).
-  Divergence ≥ 3 s keeps it degraded; ≥ 8 s enters **FAIL_SAFE**: all signals
-  red, scheduler suspended, only a controller ACK restores trust. Delayed ACKs
-  after the deadline are still applied (actual snaps back to desired) but the
-  incident stays in the audit log.
-- **Polling survives outages.** A failed poll shows the error banner but the
-  next tick retries; if the API is unreachable entirely the console switches to
-  the demo adapter so the operator UI never goes blank (clearly badged).
-- **Non-blocking drivers.** The demo backend is driven by a 500 ms
-  `setTimeout` chain and the UI by `usePolling` — no blocking `sleep()`
-  anywhere, so a hung request can never freeze the state machine.
-- **Audit trail is append-only** — every transition (including rejected and
-  duplicate events, timeouts, mode changes) is recorded with metadata, giving a
-  full forensic trail for post-incident review.
+---
 
-## 4. Assumptions / Questions
+## 3. Crash Recovery Protocol
 
-**Assumptions made**
+### What is persisted (PostgreSQL)
 
-1. Scope is **frontend only**; `server/` (Express + Prisma scaffold) is left
-   untouched and documented as a plan (`docs/BACKEND_PLAN.md`) with no code.
-2. A real intersection controller is simulated by the ACK/NACK/OFFLINE controls
-   and the demo adapter; "bay interlock" is modelled as vehicle clearance
-   telemetry (`VEHICLE_CLEARED`) rather than a separate interlock state.
-3. One junction is controlled by exactly one controller at a time (no
-   multi-controller handover).
-4. Queues are per direction (NORTH/SOUTH/EAST/WEST); an axis score sums both
-   of its directions.
-5. The initial state after creation is all-red until the first demand; the
-   first grant bootstraps `actual = desired` (controller starts in sync).
-6. Polling (1.2 s) is acceptable for HMI freshness; no WebSockets/SSE per the
-   assessment's REST + polling requirement.
+| Table | Content | Written |
+|---|---|---|
+| `Junction` | id, name | on create (upsert) |
+| `TelemetryEvent` | every accepted event (`id` = `event_id`, vehicle, type, direction, `sequenceNo`, `occurredAt`) | after each accepted event |
+| `AuditLog` | every audit record (type, direction, mode, description, metadata, time) | after each record |
+| `bay_interlocks` | one row per junction/bay (lock columns exist, see §5) | on junction create |
 
-**Open questions for the reviewer**
+Writes happen **after** the in-memory change, fire-and-forget (`safePersist`), so a database outage never blocks the control loop: it logs a warning and the API keeps running in memory.
 
-1. Should FAIL_SAFE persist across a backend restart (safety state must be
-   persisted) or may replay re-derive it from the last known divergence?
-2. Is manual-override expiry (60 s) a hard requirement, and should expiry be
-   persisted so a restart can't extend an override?
-3. Should the audit history be immutable (append-only, no retention cap) and
-   for how long?
-4. Concurrency test: the assessment mentions "Concurrent Stress Test" — is a
-   server-side race (two operators issuing commands simultaneously) expected to
-   be arbitrated by optimistic `version` checking or by row locks?
-5. Are factory vehicles' `sequence_no` values globally unique per vehicle, or
-   per vehicle **per junction** (schema currently unique per `(vehicleId, sequenceNo)`)?
+### What happens on restart (implemented)
 
-## 5. Implementation Status
+`restoreFromDb()` in `server/src/index.ts`:
+1. Load all junctions and re-create their engines (`registry.adopt`).
+2. Re-seed the in-memory audit history from the newest 500 `AuditLog` rows.
+3. **Replay all persisted telemetry events** in `occurredAt` order through the normal ingest path (with persistence hooks muted so nothing is double-written). Because ingest is idempotent, replay is safe, and queues, vehicle sequence numbers, the seen-event set and any active emergency are re-derived.
+4. Resume the scheduler.
+
+The engine starts from the safe cold state: all signals RED, no active axis, controller ONLINE. The first replayed or new arrival grants a green directly because the signals begin all-red (`actual = desired` bootstrap), and every later transition goes through YELLOW → ALL_RED. If PostgreSQL is not reachable at boot, the server starts empty and in-memory.
+
+### Mid-transition crash: handling
+
+- **Implemented:** a crash during YELLOW/ALL_RED/GREEN restarts at the all-red cold state described above. This is the safe direction (the intersection is never restored to a green it can't confirm), but stage, mode and desired/actual signals are *not* restored, and the replay uses restart time as the arrival time, so wait times (and therefore starvation credit) start over.
+- **Target protocol (not implemented yet):** persist `mode`, `stage`, `desiredPhase`, `actualPhase`, `transitionDueAt`, `manualExpiresAt`, `version` in the `Junction` row (columns already exist in the schema) on every transition; on boot treat `actual` as *unknown*, command ALL_RED, hold it for at least `ALL_RED_MS`, and only resume scheduling after a controller ACK; restore a persisted FAIL_SAFE as FAIL_SAFE; keep a persisted manual expiry so a restart can't extend an override.
+
+### Related fault handling at runtime
+
+- A command not ACKed within 5 s → `TIMED_OUT`; desired ≠ actual → DEGRADED; ≥ 8 s of divergence → FAIL_SAFE (all desired signals red, scheduler stops).
+- NACK or OFFLINE → command rejected, junction DEGRADED. A late ACK for an expired command is reported as "No such pending command" and audited (`ACK_UNKNOWN`).
+- The audit log records rejected, duplicate and out-of-order events, timeouts and mode changes.
+
+---
+
+## 4. Assumptions / Questions / Requirement Issues
+
+**Assumptions**
+1. `direction` (NORTH/SOUTH/EAST/WEST) is part of every telemetry event: the brief's field list omits it but queues are per direction.
+2. `sequence_no` is per vehicle: the stale rule is "≤ last seen for that vehicle", and a clear for a vehicle that isn't queued is clamped at 0.
+3. Vehicles leave a queue only by a `VEHICLE_CLEARED` event; there is no throughput model. The built-in traffic simulator (`TRAFFIC_SIM`) generates arrivals every ~2.2 s and clears every ~1.6 s so the console has live data.
+4. One junction = one controller; the simulated controller auto-ACKs after 500 ms.
+5. Queues' wait time is measured from server receive time.
+6. Polling every 1.2 s is acceptable for the HMI (no SSE/WebSocket).
+7. The "bay interlock" is modelled as junction/phase interlocking plus a `bay_interlocks` table; there is no separate bay-lock state machine yet.
+
+**Ambiguities / trade-offs**
+- **FAIL_SAFE drops signals directly to red.** `enterFailSafe` sets desired to all-red without passing through YELLOW from a green phase. That deliberately overrides invariant 2 in the one case where waiting 5 s for yellow is itself the risk; this is a judgement call that should be confirmed.
+- **FAIL_SAFE exit is under-specified.** The documentation says a controller ACK restores trust, but a FAIL_SAFE junction has no pending command to acknowledge, so in the current code it is left by an operator `MANUAL_GREEN_REQUEST` or an emergency arrival. An explicit reset/recovery command should be added.
+- **Emergency cancels manual** (rather than suspending it), to keep the state machine simple and the emergency path unconditional.
+- **Controller fault injection works against the demo adapter only.** In live mode the server auto-ACKs after 500 ms, so ACK/NACK/OFFLINE/DELAYED can only be exercised by calling `POST /api/controller/ack` within that window; the console's "arm next response" control applies to demo mode.
+- **Persistence is asynchronous and not transactional** with the in-memory change; if the process dies between the two, the last event may be lost.
+- **Audit immutability is by convention**: the API has no update/delete for audit rows, but the table has no database-level protection and `DELETE /api/junctions/:id` removes a junction's audit rows.
+- **Schema notes:** `TelemetryEvent` has `@@unique([vehicleId, sequenceNo])` (not scoped by junction); `VehicleSequence` and `ControllerCommand` models and the `Junction` state columns exist but aren't written yet.
+- **API documentation drift:** `docs/API.md` still describes a single-event telemetry body, an `ack` field and `409` on version mismatch. The server actually accepts `{ "events": [...] }`, uses `junction_id`, `command_id` and `response` for acks, returns `{ "error": "message" }`, and reports a version mismatch as outcome `CONFLICT` in a `200` response. The history endpoint does not support `before`.
+
+**Questions for the reviewer**
+1. Must FAIL_SAFE survive a restart, and should the manual-override expiry be persisted?
+2. Is `sequence_no` unique per vehicle globally or per junction?
+3. Should a conflicting command be an HTTP `409` or a domain outcome in a `200`?
+4. What retention and immutability requirements apply to the audit log?
+
+---
+
+## 5. Implementation Status & Next Steps
 
 | Area | Status | Notes |
 |---|---|---|
-| Project scaffold (Next 16, TS, Tailwind 4, Vitest, ESM) | ✅ Done | `npm run build` clean |
-| Domain engine: state machine + 4 safety invariants | ✅ Done | `client/src/engine/junction.ts` |
-| Scheduling formula + starvation guard | ✅ Done | `client/src/engine/scheduling.ts` |
-| Engine test suites | ✅ Done | **35/35 passing** (`npm test`) |
-| Live intersection view (desired vs actual, queues, mode) | ✅ Done | `IntersectionView.tsx` |
-| Operator control panel (ACK/NACK/OFFLINE, emergency, manual) | ✅ Done | `ControlPanel.tsx` |
-| Concurrent Stress Test (4–5 rapid events, 1 click) | ✅ Done | in `ControlPanel.tsx` |
-| Filterable audit history | ✅ Done | `AuditHistory.tsx` |
-| Junction switching / creation | ✅ Done | `JunctionManager.tsx` |
-| Loading states, disabled buttons, error banners | ✅ Done | across all components |
-| Demo-mode fallback (no backend needed) | ✅ Done | `demoAdapter.ts` + banner |
-| Custom HMI theme (no default Tailwind colours) | ✅ Done | `globals.css` `@theme` |
-| Backend (Express/Prisma/PostgreSQL) | 📋 Plan only | `docs/BACKEND_PLAN.md` — no code, per requirements |
-| Real controller integration | ⏳ Not in scope | contract defined in `docs/API.md` |
+| Domain engine: state machine, 4 invariants, scoring, starvation guard | ✅ Done | `client/src/engine/` |
+| Engine tests | ✅ 35 tests | 22 engine + 13 scheduling (`npm test` in `client/`) |
+| REST API: telemetry, commands, ack, history, junction create/list/get/delete | ✅ Done | `server/src/index.ts` |
+| Idempotent ingest (event_id, sequence_no, clamp, validation) | ✅ Done | engine + DB upsert |
+| Per-junction serialisation, `If-Match`, `request_id` idempotency | ✅ Done | `registry.ts` |
+| Non-blocking scheduler / timers | ✅ Done | 100 ms tick, deadline based |
+| Emergency preemption, manual override, expiry, conflict policy | ✅ Done | |
+| Desired vs actual, command timeout, DEGRADED / FAIL_SAFE | ✅ Done | exit path from FAIL_SAFE is partial (see §4) |
+| PostgreSQL persistence: events, audit, junctions | ✅ Done | async, best effort |
+| Crash recovery by replaying telemetry | 🟡 Partial | mode/stage/desired/actual are not persisted (§3) |
+| Operator console: live view, desired vs actual, queues, mode, controller | ✅ Done | |
+| Control panel + one-click Concurrent Stress Test | ✅ Done | |
+| Filterable audit history (event type / direction / mode) | ✅ Done | server-side filters + limit |
+| Junction switching / creation / deletion | ✅ Done | |
+| Loading, disabled and error states; demo fallback | ✅ Done | |
+| Controller fault injection against the live backend | 🟡 Partial | demo mode only (§4) |
+| Bay interlock locking (`bay_interlocks`) | 🟡 Schema only | `locked_by` / `locked_at` never set by code |
+| Backend automated tests | ❌ Not started | `server` has no test files |
+| MQTT transport | ❌ Not started | optional |
+| Authentication / authorisation | ❌ Not started | |
+
+**Next steps (in order):**
+1. Persist full junction state (mode, stage, desired/actual, `transitionDueAt`, manual expiry) and restore it on boot with the "actual = unknown → command ALL_RED → wait for ACK" protocol.
+2. Add an explicit FAIL_SAFE reset command and decide the FAIL_SAFE-from-GREEN transition rule.
+3. Make persistence transactional per mailbox job (outbox or write-ahead event log).
+4. Server-side tests (HTTP, concurrency, restart/recovery) and a live controller simulator with selectable ACK/NACK/OFFLINE/DELAYED.
+5. Update `docs/API.md` to match the implemented contract; use Zod (already a dependency) for request validation.
+6. Switch the console to SSE for push updates; add MQTT ingestion; implement real bay locking.
+7. Database-level append-only audit protection and `before`-cursor history paging.
+
+---
 
 ## 6. AI / Tool Usage
 
-- **AI assistant (OpenCode agent)** was used to scaffold the repository, write
-  the domain engine, components and tests, and iterate until `vitest` (35/35)
-  and `next build` passed. Design decisions (weights, timings, invariants,
-  fail-safe ladder) are documented above so the code can be reviewed without
-  trusting the AI.
-- **Manual verification by the AI:** repeated `npx vitest run` and
-  `npm run build` cycles; failing assertions were used to tighten engine
-  behaviour (cold-start green grant, scheduler tie-breaking, manual-expiry
-  settling, divergence windows).
-- **Tools:** Next.js/React/Tailwind/Vitest documentation, repo file reads and
-  targeted edits. No code was copied from external projects; the safety
-  invariants and scoring formula are original to this submission.
-- **Transparency:** the demo adapter is clearly badged in the UI so nobody
-  mistakes simulated telemetry for live factory data.
+- **OpenCode AI agent:** Organised the code of the project.
+- **Claude (Anthropic):** used to create plan of the project.
