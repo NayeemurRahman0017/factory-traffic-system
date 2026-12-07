@@ -177,7 +177,7 @@ async function restoreFromDb(): Promise<boolean> {
       registry.seedHistory(
         j.id,
         auditRows
-          .map((r) => ({
+  .map((r: (typeof auditRows)[number]) => ({
             id: r.id,
             junction_id: r.junctionId,
             event_type: r.eventType,
